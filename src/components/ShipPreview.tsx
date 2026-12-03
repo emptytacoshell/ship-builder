@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BuildState, CannonTierId } from '../types/build';
+import type { BuildState, CannonTierId, WoodId } from '../types/build';
 import { getShipClass, type HullGeometry } from '../data/shipClasses';
+import { WOOD_GRAIN, type GrainTile, grainLinePath, grainLineShifts } from '../lib/grain';
 import { useScene, type TimeOfDay } from '../state/scene';
 import { Flag } from './Flag';
 import { Figurehead } from './Figurehead';
@@ -8,17 +9,7 @@ import { Figurehead } from './Figurehead';
 const VB_W = 800;
 const VB_H = 460;
 const WATER_Y = 360;
-// Shift the whole scene upward so the hull clears the bottom carousel.
-const SCENE_SHIFT = 110;
-// How far the sky/sea/waves extend beyond the frame so zooming out never
-// reveals gaps at the edges (covers the full frame down to the min zoom).
-const BLEED = 1200;
-// A repeating wave path that spans the full bled width.
-const wavePath = (y: number, amp: number) =>
-  `M ${-BLEED} ${y} q 40 ${-amp} 80 0 ` + 't 80 0 '.repeat(Math.ceil((VB_W + 2 * BLEED) / 80));
-// Bounds for the combined (auto-fit × user) zoom scale.
-const MIN_SCALE = 0.3;
-const MAX_SCALE = 4;
+const MOBILE_PANEL_SHIP_OFFSET = 230;
 
 interface Palette {
   skyTop: string;
@@ -43,10 +34,41 @@ const STARS: ReadonlyArray<readonly [number, number]> = [
   [380, 140], [620, 150], [270, 70], [700, 120],
 ];
 
-export function ShipPreview({ build, background = false }: { build: BuildState; background?: boolean }) {
+function getContrastingLabelColor(hexColor: string) {
+  const channels = [1, 3, 5].map((offset) => Number.parseInt(hexColor.slice(offset, offset + 2), 16) / 255);
+  const [red, green, blue] = channels.map((channel) =>
+    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
+  );
+  const luminance = red! * 0.2126 + green! * 0.7152 + blue! * 0.0722;
+  return luminance > 0.2 ? '#2b1d10' : '#f2e2bd';
+}
+
+export function ShipPreview({
+  build,
+  background = false,
+  panelOpen = false,
+}: {
+  build: BuildState;
+  background?: boolean;
+  panelOpen?: boolean;
+}) {
   const { scene } = useScene();
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  const shipPositionRef = useRef<SVGGElement>(null);
+  const previousPanelOpen = useRef(panelOpen);
   const { timeOfDay, weather } = scene;
   const palette = PALETTES[timeOfDay];
+
+  useEffect(() => {
+    const updateViewportSize = () => {
+      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', updateViewportSize);
+    return () => window.removeEventListener('resize', updateViewportSize);
+  }, []);
 
   const isNight = timeOfDay === 'night';
   const isStorm = weather === 'storm';
@@ -69,145 +91,68 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
   const mastXs =
     masts === 1 ? [cx] : Array.from({ length: masts }, (_, i) => startX + (mastSpan / (masts - 1)) * i);
 
-  // Focus zoom: when a part is changed, briefly zoom the preview onto that
-  // region so the user sees the update, then ease back to the full view.
-  const [focus, setFocus] = useState<{ x: number; y: number; zoom: number } | null>(null);
-  const prevBuild = useRef<BuildState>(build);
-  useEffect(() => {
-    const prev = prevBuild.current;
-    prevBuild.current = build;
-    if (prev === build) return;
+  // Fixed 15ft reference boat: sized proportionally to the current ship so it
+  // always represents the same real-world length, giving a "scale" to compare
+  // ship sizes against. Positioned in open water to the left of the ship.
+  const DINGHY_FT = 15;
+  const pixelsPerFt = (geo.halfLen * 2) / shipClass.lengthFt;
+  const dinghyLen = DINGHY_FT * pixelsPerFt;
+  const dinghyX = cx - geo.halfLen - 28 - dinghyLen / 2;
+  const viewportWidth = Math.max(1, viewportSize.width);
+  const viewportHeight = Math.max(1, viewportSize.height);
+  const mobileScene = background && viewportWidth <= 700;
+  const boatOffset = mobileScene ? 36 : 0;
+  const viewBoxY = mobileScene ? -32 : 0;
+  const viewBoxBottom = VB_H + (mobileScene ? 310 : 0);
+  const viewBoxHeight = viewBoxBottom - viewBoxY;
+  const waveRows = Array.from(
+    { length: Math.ceil((viewBoxBottom - WATER_Y - 12) / 22) },
+    (_, index) => WATER_Y + 16 + index * 22,
+  ).filter((y) => y < viewBoxBottom - 4);
+  const artworkHeight = Math.min(viewportHeight, viewportWidth * viewBoxHeight / VB_W);
+  const artworkTop = (viewportHeight - artworkHeight) / 2;
+  const skyStartOffset = (0 - viewBoxY) / viewBoxHeight;
+  const waterlineOffset = (WATER_Y - viewBoxY) / viewBoxHeight;
+  const celestialY = mobileScene ? 55 : 90;
+  const gradientStop = (y: number) => `${(y / viewportHeight * 100).toFixed(2)}%`;
 
-    let target: { x: number; y: number; zoom: number } | null = null;
-    if (prev.shipClassId !== build.shipClassId) {
-      target = { x: cx, y: (deckY + WATER_Y) / 2, zoom: 1.25 };
-    } else if (prev.hull !== build.hull) {
-      target = { x: cx, y: (deckY + WATER_Y + geo.keel) / 2, zoom: 1.4 };
-    } else if (prev.rigging !== build.rigging) {
-      target = { x: cx, y: mastTopY(0) + 24, zoom: 1.5 };
-    } else if (prev.armament !== build.armament) {
-      target = { x: cx, y: deckY + geo.freeboard * 0.45, zoom: 1.5 };
-    } else if (prev.flag !== build.flag) {
-      target = { x: mastXs[0]!, y: mastTopY(0) + 14, zoom: 2 };
-    } else if (prev.figurehead !== build.figurehead) {
-      target = { x: bowX - 12, y: deckY + 16, zoom: 2.2 };
+  useEffect(() => {
+    const shipPosition = shipPositionRef.current;
+    if (!shipPosition) return;
+
+    const baseOffset = mobileScene ? 36 : 0;
+    const from = baseOffset + (mobileScene && previousPanelOpen.current ? MOBILE_PANEL_SHIP_OFFSET : 0);
+    const to = baseOffset + (mobileScene && panelOpen ? MOBILE_PANEL_SHIP_OFFSET : 0);
+    previousPanelOpen.current = panelOpen;
+
+    if (from === to || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      shipPosition.setAttribute('transform', `translate(0 ${to})`);
+      return;
     }
 
-    if (!target) return;
-    setFocus(target);
-    const id = window.setTimeout(() => setFocus(null), 2500);
-    return () => window.clearTimeout(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [build]);
-
-  // Persistent user zoom (scroll wheel / arrow keys) anchored on the ship
-  // center. Composes on top of the temporary focus zoom; dblclick resets.
-  // Persistent user zoom, expressed as a MULTIPLIER on top of the auto-fit
-  // scale. 1 = "fit the ship to the visible area"; the user zooms in/out from
-  // there with the wheel, arrow keys, or double-click (which resets to fit).
-  const [userZoom, setUserZoom] = useState(1);
-  const [fitZoom, setFitZoom] = useState(1);
-  const svgRef = useRef<SVGSVGElement>(null);
-  const clampUser = (z: number) => Math.min(6, Math.max(0.4, z));
-
-  // Auto-fit: measure the visible gap between the side panels and scale the
-  // ship to fill it, so the whole vessel is always visible at the default
-  // zoom (also gives "auto-scale when ship type is changed"). Recomputes on
-  // resize and whenever the ship class (hull size) changes.
-  useEffect(() => {
-    const svg = svgRef.current;
-    const stage = svg?.closest('.builder__stage');
-    const mid = stage?.querySelector('.builder__mid');
-    if (!stage || !mid) return;
-
-    const compute = () => {
-      const stageRect = stage.getBoundingClientRect();
-      const midRect = mid.getBoundingClientRect();
-      if (stageRect.width === 0 || midRect.width === 0) return;
-
-      const left = mid.querySelector('.builder__left');
-      const right = mid.querySelector('.builder__right');
-
-      let availableWidth = midRect.width;
-      if (left && right) {
-        const leftRect = left.getBoundingClientRect();
-        const rightRect = right.getBoundingClientRect();
-        const gap = rightRect.left - leftRect.right;
-        if (gap > 0) availableWidth = gap;
-      }
-
-      const pxPerUnit = Math.max(stageRect.width / VB_W, stageRect.height / VB_H);
-      const shipViewBox = geo.halfLen * 2 * 1.18; // margin for bowsprit/figurehead
-      const nextFitZoom = Math.min(2, Math.max(0.35, (availableWidth / pxPerUnit) / shipViewBox));
-      setFitZoom((current) => (Math.abs(current - nextFitZoom) < 0.01 ? current : nextFitZoom));
+    const startTime = performance.now();
+    let animationFrame = 0;
+    const animate = (time: number) => {
+      const progress = Math.min((time - startTime) / 650, 1);
+      const easedProgress = 1 - (1 - progress) ** 3;
+      const offset = from + (to - from) * easedProgress;
+      shipPosition.setAttribute('transform', `translate(0 ${offset})`);
+      if (progress < 1) animationFrame = window.requestAnimationFrame(animate);
     };
 
-    compute();
-
-    const resizeObserver = new ResizeObserver(() => compute());
-    resizeObserver.observe(stage);
-    resizeObserver.observe(mid);
-
-    window.addEventListener('resize', compute);
-    return () => {
-      resizeObserver.disconnect();
-      window.removeEventListener('resize', compute);
-    };
-  }, [geo.halfLen]);
-
-  // Wheel + double-click live on the STAGE (not the SVG) so the whole preview
-  // region responds, including over the floating side panels. The bottom
-  // carousel is excluded so it can still scroll.
-  useEffect(() => {
-    const stage = svgRef.current?.closest('.builder__stage');
-    if (!stage) return;
-    const onWheel: EventListener = (event) => {
-      const e = event as WheelEvent;
-      const carousel = stage.querySelector('.builder__carousel');
-      if (carousel && e.target instanceof Node && carousel.contains(e.target)) return;
-      e.preventDefault();
-      setUserZoom((z) => clampUser(z * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
-    };
-    const onDblClick = () => setUserZoom(1);
-    stage.addEventListener('wheel', onWheel, { passive: false });
-    stage.addEventListener('dblclick', onDblClick);
-    return () => {
-      stage.removeEventListener('wheel', onWheel);
-      stage.removeEventListener('dblclick', onDblClick);
-    };
-  }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setUserZoom((z) => clampUser(z + 0.1));
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setUserZoom((z) => clampUser(z - 0.1));
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, fitZoom * userZoom));
-  const zoomCenterY = WATER_Y - geo.freeboard * 0.5;
-  const userTransform = `translate(${cx} ${zoomCenterY}) scale(${scale}) translate(${-cx} ${-zoomCenterY})`;
-  const focusTransform = focus
-    ? `translate(${focus.x} ${focus.y}) scale(${focus.zoom}) translate(${-focus.x} ${-focus.y})`
-    : undefined;
-  const sceneTransform = [userTransform, focusTransform].filter(Boolean).join(' ');
+    animationFrame = window.requestAnimationFrame(animate);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [mobileScene, panelOpen]);
 
   return (
     <svg
       id="ship-preview-svg"
-      ref={svgRef}
-      viewBox={`0 0 ${VB_W} ${VB_H}`}
+      viewBox={`0 ${viewBoxY} ${VB_W} ${viewBoxHeight}`}
       className={background ? 'ship-preview ship-preview--bg' : 'ship-preview'}
-      preserveAspectRatio={background ? 'xMidYMin slice' : 'xMidYMid meet'}
+      preserveAspectRatio="xMidYMid meet"
+      style={background ? {
+        background: `linear-gradient(180deg, ${palette.skyTop} 0%, ${palette.skyTop} ${gradientStop(artworkTop + artworkHeight * skyStartOffset)}, ${palette.skyBottom} ${gradientStop(artworkTop + artworkHeight * waterlineOffset)}, ${palette.sea} ${gradientStop(artworkTop + artworkHeight * waterlineOffset)}, ${palette.seaDeep} ${gradientStop(artworkTop + artworkHeight)}, ${palette.seaDeep} 100%)`,
+      } : undefined}
       role="img"
       aria-label={build.name}
     >
@@ -217,37 +162,28 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
           50%  { transform: translateY(5px) rotate(-0.6deg); }
           100% { transform: translateY(0px) rotate(0deg); }
         }
-        @keyframes wave-drift {
-          0% { transform: translateX(0); }
-          50% { transform: translateX(-80px); }
-          100% { transform: translateX(-160px); }
-        }
-        @keyframes wave-drift-slow {
-          0% { transform: translateX(0); }
-          50% { transform: translateX(80px); }
-          100% { transform: translateX(160px); }
-        }
+        @keyframes wave-sway { from { transform: translateX(-18px); } to { transform: translateX(18px); } }
         @keyframes cloud-drift { from { transform: translateX(-120px); } to { transform: translateX(900px); } }
         @keyframes rain-fall { from { transform: translateY(-60px); } to { transform: translateY(480px); } }
         @keyframes lightning { 0%, 92%, 100% { opacity: 0; } 93%, 95% { opacity: 0.5; } 94% { opacity: 0.15; } }
         @keyframes celestial-pulse { 0%, 100% { opacity: 0.75; } 50% { opacity: 0.95; } }
+        @keyframes dinghy-bob { 0%, 100% { transform: translateY(0px) rotate(0deg); } 50% { transform: translateY(3px) rotate(0.5deg); } }
         .ship-bob { animation: ship-bob ${waveDuration}s ease-in-out infinite; transform-origin: ${cx}px ${WATER_Y}px; }
-        .wave-a { animation: wave-drift ${waveDuration}s ease-in-out infinite; }
-        .wave-b { animation: wave-drift-slow ${isStorm ? 8 : 18}s ease-in-out infinite; }
+        .dinghy { animation: dinghy-bob 5.5s ease-in-out infinite; transform-origin: ${dinghyX}px ${WATER_Y + 4}px; }
+        .wave-line--fast { animation: wave-sway ${isStorm ? 3 : 7}s ease-in-out infinite alternate; }
+        .wave-line--slow { animation: wave-sway ${isStorm ? 4 : 9}s ease-in-out infinite alternate; }
+        @media (prefers-reduced-motion: reduce) { .wave-line { animation: none !important; } }
         .cloud { animation: cloud-drift ${isWindy ? 14 : 40}s linear infinite; }
         .rain-drop { animation: rain-fall 0.7s linear infinite; }
         .lightning { animation: lightning 5s linear infinite; }
         .celestial { animation: celestial-pulse 5s ease-in-out infinite; }
-        .focus-layer { transition: transform 0.3s cubic-bezier(0.34, 1.2, 0.5, 1); }
       `}</style>
       <defs>
-        {/* Gradients are anchored in user space so the bled rects keep the
-            same colors as the original frame instead of stretching. */}
-        <linearGradient id="sea" gradientUnits="userSpaceOnUse" x1="0" y1={WATER_Y} x2="0" y2={VB_H + SCENE_SHIFT}>
+        <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={palette.sea} />
           <stop offset="100%" stopColor={palette.seaDeep} />
         </linearGradient>
-        <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2={WATER_Y}>
+        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={palette.skyTop} />
           <stop offset="100%" stopColor={palette.skyBottom} />
         </linearGradient>
@@ -258,10 +194,8 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
         <WoodGrainPatterns />
       </defs>
 
-      <g transform={`translate(0 ${-SCENE_SHIFT})`}>
-      <g className="focus-layer" transform={sceneTransform}>
-      {/* Sky (bled so it covers the frame at any zoom) */}
-      <rect x={-BLEED} y={-BLEED} width={VB_W + 2 * BLEED} height={WATER_Y + BLEED} fill="url(#sky)" />
+      {/* Sky */}
+      <rect x={0} y={0} width={VB_W} height={WATER_Y} fill="url(#sky)" />
 
       {/* Stars at night */}
       {isNight && (
@@ -273,8 +207,8 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
       )}
 
       {/* Sun / moon */}
-      <circle cx={650} cy={90} r={60} fill={palette.celestialGlow} opacity={0.18} />
-      <circle className="celestial" cx={650} cy={90} r={isNight ? 26 : 44} fill={palette.celestial} opacity={0.9} />
+      <circle cx={650} cy={celestialY} r={60} fill={palette.celestialGlow} opacity={0.18} />
+      <circle className="celestial" cx={650} cy={celestialY} r={isNight ? 26 : 44} fill={palette.celestial} opacity={0.9} />
 
       {/* Clouds when windy or in a storm */}
       {(isWindy || isStorm) && (
@@ -286,38 +220,53 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
         </g>
       )}
 
-      {/* Sea (bled so it covers the frame at any zoom) */}
-      <rect x={-BLEED} y={WATER_Y} width={VB_W + 2 * BLEED} height={VB_H - WATER_Y + SCENE_SHIFT + BLEED} fill="url(#sea)" />
+      {/* Sea */}
+      <rect x={0} y={WATER_Y} width={VB_W} height={viewBoxBottom - WATER_Y} fill="url(#sea)" />
 
       {/* Animated waves */}
-      <g className="wave-a" stroke={palette.wave} strokeWidth={2} fill="none" opacity={isStorm ? 0.7 : 0.5}>
-        <path d={wavePath(WATER_Y + 20, 10)} />
-      </g>
-      <g className="wave-b" stroke={palette.wave} strokeWidth={2} fill="none" opacity={isStorm ? 0.55 : 0.35}>
-        <path d={wavePath(WATER_Y + 42, 8)} />
-      </g>
+      {waveRows.map((y, index) => (
+        <g
+          key={y}
+          className={`wave-line ${index % 2 === 0 ? 'wave-line--fast' : 'wave-line--slow'}`}
+          stroke={palette.wave}
+          strokeWidth={2}
+          fill="none"
+          opacity={(isStorm ? 0.7 : 0.5) - (index % 3) * 0.1}
+        >
+          <path d={`M -80 ${y} q 40 ${index % 2 === 0 ? -8 : -5} 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0 t 80 0`} />
+        </g>
+      ))}
 
       {/* The ship, gently bobbing on the water */}
-      <g className="ship-bob">
-        {/* Sails + masts */}
-        {mastXs.map((mx, i) => (
-          <g key={i}>
-            <line x1={mx} y1={mastTopY(i)} x2={mx} y2={deckY} stroke="#3a2417" strokeWidth={5} />
-            <Sail style={build.rigging.sailStyle} color={build.rigging.sailColor} x={mx} top={mastTopY(i)} deckY={deckY} />
-          </g>
-        ))}
+      <g
+        ref={shipPositionRef}
+        className="ship-position"
+        transform={boatOffset ? `translate(0 ${boatOffset})` : undefined}
+      >
+        <g className="ship-bob">
+          {/* Sails + masts */}
+          {mastXs.map((mx, i) => (
+            <g key={i}>
+              <line x1={mx} y1={mastTopY(i)} x2={mx} y2={deckY} stroke="#3a2417" strokeWidth={5} />
+              <Sail style={build.rigging.sailStyle} color={build.rigging.sailColor} x={mx} top={mastTopY(i)} deckY={deckY} />
+            </g>
+          ))}
 
-        {/* Flag on the rearmost (leftmost) mast */}
-        <Flag flag={build.flag} originX={mastXs[0]!} originY={mastTopY(0)} fly={1} />
+          {/* Flag on the rearmost (leftmost) mast */}
+          <Flag flag={build.flag} originX={mastXs[0]!} originY={mastTopY(0)} fly={1} />
 
-        {/* Hull */}
-        <Hull build={build} geo={geo} />
+          {/* Hull */}
+          <Hull build={build} geo={geo} />
 
-        {/* Cannons (mounted across the hull's gun decks) */}
-        <Cannons count={build.armament.cannonCount} tier={build.armament.cannonTier} geo={geo} />
+          {/* Cannons (mounted across the hull's gun decks) */}
+          <Cannons count={build.armament.cannonCount} tier={build.armament.cannonTier} geo={geo} />
 
-        {/* Figurehead at the bow (front of the hull) */}
-        <Figurehead figurehead={build.figurehead} x={bowX - 12} y={deckY + 16} scale={1.1} />
+          {/* Figurehead at the bow (front of the hull) */}
+          <Figurehead figurehead={build.figurehead} x={bowX - 12} y={deckY + 16} scale={1.1} />
+        </g>
+
+        {/* Fixed 15ft reference dinghy for scale comparison */}
+          <Dinghy x={dinghyX} length={dinghyLen} labelColor={getContrastingLabelColor(palette.skyBottom)} />
       </g>
 
       {/* Rain for a storm */}
@@ -333,10 +282,7 @@ export function ShipPreview({ build, background = false }: { build: BuildState; 
       )}
 
       {/* Lightning flash + storm dimming */}
-      {isStorm && <rect className="lightning" x={0} y={0} width={VB_W} height={VB_H} fill="#ffffff" opacity={0} />}
-      {isStorm && <rect x={0} y={0} width={VB_W} height={VB_H} fill="#0a1520" opacity={0.25} />}
-      </g>
-      </g>
+      {isStorm && <rect className="lightning" x={0} y={viewBoxY} width={VB_W} height={viewBoxHeight} fill="#ffffff" opacity={0} />}
     </svg>
   );
 }
@@ -348,6 +294,46 @@ function Cloud({ x, y, scale }: { x: number; y: number; scale: number }) {
       <ellipse cx={36} cy={6} rx={40} ry={22} />
       <ellipse cx={-34} cy={8} rx={34} ry={18} />
       <ellipse cx={12} cy={-12} rx={32} ry={18} />
+    </g>
+  );
+}
+
+/** A small, fixed-size rowboat used as a real-world scale reference (15ft). */
+function Dinghy({ x, length, labelColor }: { x: number; length: number; labelColor: string }) {
+  const half = length / 2;
+  // Sit the dinghy at the waterline (same level as the ship) for a true size comparison.
+  const waterY = WATER_Y + 4;
+  const keelY = waterY + Math.max(6, length * 0.14);
+  const gunwale = waterY - Math.max(5, length * 0.09);
+  const color = '#5a4632';
+  const sternX = x - half;
+  const bowX = x + half;
+  const keelBulge = Math.max(4, length * 0.06);
+  const hullPath = `M ${sternX} ${waterY}
+    Q ${x} ${waterY + 3} ${bowX} ${waterY}
+    L ${bowX - half * 0.3} ${keelY}
+    Q ${x} ${keelY + keelBulge} ${sternX + half * 0.3} ${keelY}
+    Z`;
+  return (
+    <g className="dinghy">
+      {/* hull */}
+      <path d={hullPath} fill={color} stroke="#241408" strokeWidth={1.5} />
+      <path d={hullPath} fill="url(#hullShade)" />
+      {/* gunwale (top rail) */}
+      <path d={`M ${sternX} ${waterY} Q ${x} ${gunwale} ${bowX} ${waterY}`} fill="none" stroke="#241408" strokeWidth={1.5} />
+      {/* scale label */}
+      <line x1={x} y1={gunwale} x2={x} y2={gunwale - 12} stroke={labelColor} strokeWidth={1} opacity={0.85} />
+      <text
+        x={x}
+        y={gunwale - 16}
+        textAnchor="middle"
+        fontSize={11}
+        fill={labelColor}
+        opacity={0.9}
+        style={{ fontFamily: 'var(--font-display, sans-serif)' }}
+      >
+        15 ft
+      </text>
     </g>
   );
 }
@@ -409,56 +395,31 @@ function Sail({
   );
 }
 
-/** SVG pattern definitions for wood grain textures per wood type. */
+/**
+ * SVG pattern definitions for wood grain textures per wood type. Tiles come
+ * from `WOOD_GRAIN`, where every mark is built to tile without a visible
+ * reset (see src/lib/grain.ts).
+ */
 function WoodGrainPatterns() {
   return (
     <>
-      {/* Oak: classic straight grain with slight wave */}
-      <pattern id="wood-grain-oak" width="20" height="40" patternUnits="userSpaceOnUse">
-        <path d="M 2 0 Q 4 10 2 20 Q 0 30 3 40" stroke="#2a1508" fill="none" strokeWidth="1.5" opacity="0.3" />
-        <path d="M 8 0 Q 10 12 8 24 Q 6 34 9 40" stroke="#2a1508" fill="none" strokeWidth="1" opacity="0.2" />
-        <path d="M 14 0 Q 16 8 14 20 Q 12 32 15 40" stroke="#1a0f05" fill="none" strokeWidth="1.2" opacity="0.25" />
-        <path d="M 0 10 Q 5 12 10 10 Q 15 8 20 10" stroke="#1a0f05" fill="none" strokeWidth="0.8" opacity="0.12" />
-      </pattern>
-
-      {/* Walnut: rich cathedral / wavy grain */}
-      <pattern id="wood-grain-walnut" width="30" height="50" patternUnits="userSpaceOnUse">
-        <path d="M 0 5 Q 8 0 15 5 Q 22 10 30 5" stroke="#1a0f08" fill="none" strokeWidth="2" opacity="0.3" />
-        <path d="M 0 15 Q 10 10 15 15 Q 20 20 30 15" stroke="#1a0f08" fill="none" strokeWidth="1.5" opacity="0.2" />
-        <path d="M 0 25 Q 5 22 15 25 Q 25 28 30 25" stroke="#2a1810" fill="none" strokeWidth="1" opacity="0.25" />
-        <path d="M 0 35 Q 12 30 15 35 Q 18 40 30 35" stroke="#1a0f08" fill="none" strokeWidth="2" opacity="0.3" />
-        <path d="M 0 45 Q 8 42 15 45 Q 22 48 30 45" stroke="#1a0f08" fill="none" strokeWidth="1.5" opacity="0.2" />
-      </pattern>
-
-      {/* Ironwood: very dense, tight parallel lines */}
-      <pattern id="wood-grain-ironwood" width="12" height="30" patternUnits="userSpaceOnUse">
-        <line x1="2" y1="0" x2="2" y2="30" stroke="#0a0604" strokeWidth="1.2" opacity="0.35" />
-        <line x1="5" y1="0" x2="5" y2="30" stroke="#0a0604" strokeWidth="0.8" opacity="0.25" />
-        <line x1="8" y1="0" x2="8" y2="30" stroke="#0a0604" strokeWidth="1.4" opacity="0.3" />
-        <line x1="11" y1="0" x2="11" y2="30" stroke="#0a0604" strokeWidth="0.7" opacity="0.2" />
-      </pattern>
-
-      {/* Driftwood: weathered, broken grain with knots */}
-      <pattern id="wood-grain-driftwood" width="24" height="36" patternUnits="userSpaceOnUse">
-        <path d="M 3 0 L 3 8 M 3 14 L 3 22 M 3 28 L 3 36" stroke="#7a8a8a" fill="none" strokeWidth="1.5" opacity="0.35" />
-        <path d="M 10 0 L 10 5 M 10 12 L 10 18 M 10 26 L 10 36" stroke="#6a7a7a" fill="none" strokeWidth="1" opacity="0.3" />
-        <path d="M 17 0 L 17 10 M 17 16 L 17 20 M 17 28 L 17 33" stroke="#7a8a8a" fill="none" strokeWidth="1.2" opacity="0.25" />
-        <ellipse cx="7" cy="30" rx="3" ry="4" stroke="#5a6a6a" fill="none" strokeWidth="0.8" opacity="0.3" />
-        <path d="M 20 4 L 22 8 L 20 12" stroke="#8a9a9a" fill="none" strokeWidth="0.8" opacity="0.25" />
-      </pattern>
-
-      {/* Teak: fine, straight golden grain */}
-      <pattern id="wood-grain-teak" width="16" height="40" patternUnits="userSpaceOnUse">
-        <path d="M 3 0 Q 4 20 3 40" stroke="#5a3a10" fill="none" strokeWidth="0.8" opacity="0.25" />
-        <path d="M 8 0 Q 9 15 8 30 Q 7 35 8 40" stroke="#5a3a10" fill="none" strokeWidth="1" opacity="0.3" />
-        <path d="M 13 0 Q 14 10 13 25 Q 12 35 13 40" stroke="#6a4a18" fill="none" strokeWidth="0.7" opacity="0.2" />
-      </pattern>
-
-      {/* Ebony: very subtle, dark fine grain */}
-      <pattern id="wood-grain-ebony" width="14" height="35" patternUnits="userSpaceOnUse">
-        <path d="M 3 0 Q 4 17 3 35" stroke="#050302" fill="none" strokeWidth="1" opacity="0.45" />
-        <path d="M 9 0 Q 10 17 9 35" stroke="#050302" fill="none" strokeWidth="0.8" opacity="0.35" />
-      </pattern>
+      {(Object.entries(WOOD_GRAIN) as Array<[WoodId, GrainTile]>).map(([wood, tile]) => (
+        <pattern key={wood} id={`wood-grain-${wood}`} width={tile.width} height={tile.height} patternUnits="userSpaceOnUse">
+          {tile.lines.map((line, index) =>
+            grainLineShifts(line, tile).map((shift) => (
+              <path
+                key={`${index}:${shift}`}
+                d={grainLinePath(line, tile, shift)}
+                fill="none"
+                stroke={line.stroke}
+                strokeWidth={line.strokeWidth}
+                strokeOpacity={line.opacity}
+                strokeLinecap="round"
+              />
+            )),
+          )}
+        </pattern>
+      ))}
     </>
   );
 }
