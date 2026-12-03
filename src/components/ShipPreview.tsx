@@ -73,6 +73,7 @@ export function ShipPreview({
   const isNight = timeOfDay === 'night';
   const isStorm = weather === 'storm';
   const isWindy = weather === 'windy';
+  const waveDuration = isStorm ? 3.5 : 5;
 
   const shipClass = getShipClass(build.shipClassId);
   const masts = Math.min(build.rigging.mastCount, shipClass.maxMasts);
@@ -167,7 +168,7 @@ export function ShipPreview({
         @keyframes lightning { 0%, 92%, 100% { opacity: 0; } 93%, 95% { opacity: 0.5; } 94% { opacity: 0.15; } }
         @keyframes celestial-pulse { 0%, 100% { opacity: 0.75; } 50% { opacity: 0.95; } }
         @keyframes dinghy-bob { 0%, 100% { transform: translateY(0px) rotate(0deg); } 50% { transform: translateY(3px) rotate(0.5deg); } }
-        .ship-bob { animation: ship-bob 4.5s ease-in-out infinite; transform-origin: ${cx}px ${WATER_Y}px; }
+        .ship-bob { animation: ship-bob ${waveDuration}s ease-in-out infinite; transform-origin: ${cx}px ${WATER_Y}px; }
         .dinghy { animation: dinghy-bob 5.5s ease-in-out infinite; transform-origin: ${dinghyX}px ${WATER_Y + 4}px; }
         .wave-line--fast { animation: wave-sway ${isStorm ? 3 : 7}s ease-in-out infinite alternate; }
         .wave-line--slow { animation: wave-sway ${isStorm ? 4 : 9}s ease-in-out infinite alternate; }
