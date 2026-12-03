@@ -243,4 +243,36 @@ export const WOOD_GRAIN: Record<WoodId, GrainTile> = {
       strand(7, 1, '#050302', 0.8, 0.35),
     ],
   },
+  // Mahogany: warm reddish grain with a soft wave.
+  mahogany: {
+    width: 24,
+    height: 46,
+    lines: [
+      strand(0, 2.5, '#3a1810', 1.4, 0.3),
+      strand(6, 2, '#2a1008', 1, 0.22),
+      strand(12, 2.5, '#3a1810', 1.2, 0.28),
+      strand(18, 2, '#2a1008', 1.1, 0.22),
+      row(12, 2, '#2a1008', 0.8, 0.12),
+      row(34, 2, '#2a1008', 0.8, 0.1),
+    ],
+  },
+  // Cedar: fine, straight reddish grain.
+  cedar: {
+    width: 16,
+    height: 40,
+    lines: [
+      strand(0, 1, '#4a2818', 1, 0.3),
+      strand(8, 1, '#5a3420', 0.7, 0.2),
+    ],
+  },
+  // Pine: pale, soft grain with a knot.
+  pine: {
+    width: 20,
+    height: 44,
+    lines: [
+      strand(0, 2, '#c8a870', 1.2, 0.35),
+      strand(10, 2, '#b89860', 0.9, 0.25),
+      knot(10, 22, 3, 5, '#a8884f', 0.8, 0.3),
+    ],
+  },
 };
